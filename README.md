@@ -11,8 +11,8 @@ marcada por uma **tag** do Git (`entrega-1`, `entrega-2`, ...), e a documentaç�
 |---|---|---|---|
 | 1 | Criptografia híbrida (RSA-OAEP + AES-256-GCM) | `helpdesk/criptografia.py`, `teste_adulteracao.py` | [docs/entrega1](docs/entrega1/README.md) |
 | 2 | Cadastro e login com scrypt, salt e comparação segura | `helpdesk/autenticacao.py`, `helpdesk/chamados.py` | [docs/entrega2](docs/entrega2/README.md) |
-| 3 | Varredura com Nmap | a fazer | |
-| 4 | Auditoria e correções | a fazer | |
+| 3 | Varredura com Nmap e redução da superfície de ataque | `helpdesk/superficie.py` | [docs/entrega3](docs/entrega3/README.md) |
+| 4 | Auditoria e correção de vulnerabilidades | correções em `helpdesk/`, `reproduzir_achados.py` | [docs/entrega4](docs/entrega4/README.md) |
 
 ## Estrutura
 
@@ -26,9 +26,11 @@ Helpdesk/
 ├── tests/                    # testes automatizados (unittest)
 ├── teste_adulteracao.py      # demonstração: 11 adulterações detectadas
 ├── demonstracao_hash.py      # demonstração: SHA-256 x scrypt
+├── reproduzir_achados.py     # Entrega 4: mostra cada falha (antes) e a correção (depois)
 ├── docs/                     # documentação e evidências de cada entrega
 ├── chaves/  chamados/  dados/   # criados localmente; NÃO vão para o Git
-└── requirements.txt
+├── requirements.txt          # dependências do sistema
+└── requirements-dev.txt      # + ferramentas de auditoria (bandit, pip-audit)
 ```
 
 ## Requisitos
@@ -79,7 +81,8 @@ python -m helpdesk banco
 ## Testes e demonstrações
 
 ```
-python -m unittest -v          # 32 testes automatizados
+python -m unittest -v          # 57 testes automatizados
+python reproduzir_achados.py   # Entrega 4: 6 verificações da auditoria (todas [CORRIGIDO])
 python teste_adulteracao.py    # Entrega 1: 11 adulterações detectadas
 python demonstracao_hash.py    # Entrega 2: SHA-256 x scrypt
 ```
@@ -88,3 +91,14 @@ python demonstracao_hash.py    # Entrega 2: SHA-256 x scrypt
 
 Nenhum algoritmo criptográfico é próprio: usamos `cryptography` (Entrega 1) e `hashlib.scrypt` (Entrega 2).
 Chaves (`*.pem`), chamados cifrados e bancos de dados não vão para o Git.
+
+O sistema grava um registro de auditoria em `dados/auditoria.log` (login, falhas, bloqueios, chamados
+abertos e lidos; nunca senhas). Chamados têm limite de 64 KiB e nunca sobrescrevem arquivos existentes.
+
+### Auditoria de segurança (Entrega 4)
+
+```
+pip install -r requirements-dev.txt
+python -m pip_audit -r requirements.txt     # vulnerabilidades conhecidas nas dependências
+python -m bandit -r helpdesk                # análise estática do código
+```

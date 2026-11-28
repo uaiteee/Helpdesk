@@ -12,24 +12,34 @@ Classes (cada uma com uma responsabilidade):
       SemVerificacao        não verifica (uso offline ou em testes).
     RepositorioUsuarios     persistência em SQLite.
     PoliticaBloqueio        bloqueio temporário após falhas consecutivas.
+    Auditoria               interface do registro de eventos de segurança.
+      AuditoriaArquivo      grava uma linha JSON por evento (nunca senhas).
+      SemAuditoria          não registra (testes).
     ServicoAutenticacao     junta tudo: cadastrar() e autenticar().
 """
 
 import hashlib
 import hmac
+import json
 import os
 import re
 import sqlite3
+import sys
 import time
 import unicodedata
 import urllib.request
 from abc import ABC, abstractmethod
 from contextlib import closing
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 
 
 PERFIS = ("cliente", "analista")
+
+# A mesma mensagem para usuário inexistente, senha errada e conta bloqueada: quem tenta
+# entrar não consegue descobrir quais usuários existem (ASVS 2.2 / OWASP A07).
+MENSAGEM_LOGIN = "credenciais inválidas ou acesso temporariamente bloqueado"
 
 
 class ErroAutenticacao(Exception):
@@ -137,6 +147,8 @@ class PwnedPasswords(VerificadorVazamentos):
         self.timeout = timeout
 
     def foi_vazada(self, senha: str) -> bool:
+        if not self.URL.lower().startswith("https://"):
+            raise ErroAutenticacao("a verificação de senhas vazadas só aceita URLs https")
         digest = hashlib.sha1(senha.encode("utf-8"), usedforsecurity=False).hexdigest().upper()
         prefixo, sufixo = digest[:5], digest[5:]
         pedido = urllib.request.Request(
@@ -144,7 +156,8 @@ class PwnedPasswords(VerificadorVazamentos):
             headers={"User-Agent": "Helpdesk-Entrega2", "Add-Padding": "true"},
         )
         try:
-            with urllib.request.urlopen(pedido, timeout=self.timeout) as resposta:
+            # O esquema https foi validado acima, então file:// e outros não chegam aqui.
+            with urllib.request.urlopen(pedido, timeout=self.timeout) as resposta:  # nosec B310
                 linhas = resposta.read().decode("ascii").splitlines()
         except (OSError, UnicodeError):
             raise ErroAutenticacao(
@@ -238,6 +251,49 @@ class _Transacao:
         return False
 
 
+class Auditoria(ABC):
+    """Registro de eventos de segurança: quem fez o quê e quando. Nunca grava senhas."""
+
+    @abstractmethod
+    def registrar(self, evento: str, usuario: str = "", detalhe: str = "") -> None:
+        ...
+
+
+class SemAuditoria(Auditoria):
+    """Não registra nada (testes e uso sem arquivo de log)."""
+
+    def registrar(self, evento: str, usuario: str = "", detalhe: str = "") -> None:
+        pass
+
+
+class AuditoriaArquivo(Auditoria):
+    """Acrescenta uma linha JSON por evento a um arquivo de log."""
+
+    def __init__(self, caminho: Path):
+        self.caminho = Path(caminho)
+
+    @staticmethod
+    def _limpar(texto: str) -> str:
+        # Só caracteres seguros e tamanho limitado: impede que um nome de usuário com
+        # quebra de linha forje entradas falsas no log (CWE-117).
+        return re.sub(r"[^A-Za-z0-9._@:/ -]", "?", str(texto))[:80]
+
+    def registrar(self, evento: str, usuario: str = "", detalhe: str = "") -> None:
+        linha = {
+            "quando": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "evento": evento,
+            "usuario": self._limpar(usuario),
+        }
+        if detalhe:
+            linha["detalhe"] = self._limpar(detalhe)
+        try:
+            self.caminho.parent.mkdir(parents=True, exist_ok=True)
+            with open(self.caminho, "a", encoding="utf-8") as arquivo:
+                arquivo.write(json.dumps(linha, ensure_ascii=False) + "\n")
+        except OSError as erro:
+            print(f"Aviso: não foi possível gravar o registro de auditoria ({erro})", file=sys.stderr)
+
+
 class PoliticaBloqueio:
     """Bloqueia a conta por um tempo após falhas consecutivas."""
 
@@ -262,13 +318,15 @@ class ServicoAutenticacao:
 
     def __init__(self, repositorio: RepositorioUsuarios, hasher: HasherScrypt = None,
                  verificador: VerificadorVazamentos = None, politica_senha: PoliticaSenha = None,
-                 politica_bloqueio: PoliticaBloqueio = None, relogio=time.time):
+                 politica_bloqueio: PoliticaBloqueio = None, relogio=time.time,
+                 auditoria: Auditoria = None):
         self.repositorio = repositorio
         self.hasher = hasher or HasherScrypt()
         self.verificador = verificador or PwnedPasswords()
         self.politica_senha = politica_senha or PoliticaSenha()
         self.politica_bloqueio = politica_bloqueio or PoliticaBloqueio()
         self.relogio = relogio
+        self.auditoria = auditoria or SemAuditoria()
 
     def _normalizar_usuario(self, nome: str) -> str:
         if not self.PADRAO_USUARIO.fullmatch(nome):
@@ -278,6 +336,14 @@ class ServicoAutenticacao:
         return nome.lower()  # "Alice" e "alice" são o mesmo usuário
 
     def cadastrar(self, nome: str, senha: str, perfil: str = "cliente") -> None:
+        try:
+            self._cadastrar(nome, senha, perfil)
+        except ErroAutenticacao as erro:
+            self.auditoria.registrar("cadastro_recusado", nome, str(erro))
+            raise
+        self.auditoria.registrar("cadastro_ok", nome.lower(), perfil)
+
+    def _cadastrar(self, nome: str, senha: str, perfil: str) -> None:
         if perfil not in PERFIS:
             raise ErroAutenticacao("perfil inválido")
         nome = self._normalizar_usuario(nome)
@@ -295,16 +361,20 @@ class ServicoAutenticacao:
     def autenticar(self, nome: str, senha: str) -> Usuario:
         """Devolve o Usuario se o login estiver correto; caso contrário lança ErroAutenticacao.
 
-        A mensagem de erro é a mesma para usuário inexistente e senha errada,
-        para não revelar quais usuários existem.
+        A mensagem de erro é a mesma para usuário inexistente, senha errada e conta
+        bloqueada, e os três casos gastam o mesmo trabalho, para não revelar quais
+        usuários existem. O motivo real fica apenas no registro de auditoria.
         """
         agora = self.relogio()
         usuario = self.repositorio.buscar(nome.lower())
         if usuario is None:
             self.hasher.gastar_tempo(senha[: self.politica_senha.TAMANHO_MAXIMO])
-            raise ErroAutenticacao("credenciais inválidas")
+            self.auditoria.registrar("login_falha", nome, "usuario_inexistente")
+            raise ErroAutenticacao(MENSAGEM_LOGIN)
         if self.politica_bloqueio.esta_bloqueado(usuario, agora):
-            raise ErroAutenticacao("acesso temporariamente bloqueado")
+            self.hasher.gastar_tempo(senha[: self.politica_senha.TAMANHO_MAXIMO])
+            self.auditoria.registrar("login_bloqueado", usuario.nome)
+            raise ErroAutenticacao(MENSAGEM_LOGIN)
 
         correta = (
             len(senha) <= self.politica_senha.TAMANHO_MAXIMO
@@ -313,8 +383,12 @@ class ServicoAutenticacao:
         if not correta:
             falhas, bloqueado_ate = self.politica_bloqueio.registrar_falha(usuario, agora)
             self.repositorio.atualizar_falhas(usuario.nome, falhas, bloqueado_ate)
-            raise ErroAutenticacao("credenciais inválidas")
+            self.auditoria.registrar("login_falha", usuario.nome, "senha_incorreta")
+            if bloqueado_ate:
+                self.auditoria.registrar("conta_bloqueada", usuario.nome)
+            raise ErroAutenticacao(MENSAGEM_LOGIN)
 
         if usuario.falhas or usuario.bloqueado_ate:
             self.repositorio.atualizar_falhas(usuario.nome, 0, 0.0)
+        self.auditoria.registrar("login_ok", usuario.nome)
         return usuario

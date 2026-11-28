@@ -89,6 +89,31 @@ class TestRelatorio(Base):
         self.assertIn("| 22/tcp | OpenSSH 10.2p1 Ubuntu | OpenSSH |", texto)
 
 
+class TestXmlSeguro(Base):
+    """Achado A1: o leitor recusa XML com entidades (defusedxml)."""
+
+    def test_recusa_declaracao_de_entidade(self):
+        xml = ('<?xml version="1.0"?><!DOCTYPE nmaprun [<!ENTITY nome "ssh">]>'
+               '<nmaprun><host><ports><port protocol="tcp" portid="22"><state state="open"/>'
+               '<service name="&nome;"/></port></ports></host></nmaprun>')
+        with self.assertRaises(ValueError):
+            LeitorNmapXml().ler(self.arquivo("entidade.xml", xml))
+
+    def test_recusa_entidade_externa(self):
+        xml = ('<?xml version="1.0"?><!DOCTYPE nmaprun [<!ENTITY seg SYSTEM "file:///etc/hosts">]>'
+               '<nmaprun><host><ports><port protocol="tcp" portid="22"><state state="open"/>'
+               '<service name="&seg;"/></port></ports></host></nmaprun>')
+        with self.assertRaises(ValueError):
+            LeitorNmapXml().ler(self.arquivo("externa.xml", xml))
+
+    def test_continua_lendo_o_doctype_simples_que_o_nmap_gera(self):
+        xml = ('<?xml version="1.0"?><!DOCTYPE nmaprun><nmaprun><host><ports>'
+               '<port protocol="tcp" portid="22"><state state="open"/><service name="ssh"/></port>'
+               '</ports></host></nmaprun>')
+        portas = LeitorNmapXml().ler(self.arquivo("nmap.xml", xml))
+        self.assertEqual([p.numero for p in portas], [22])
+
+
 class TestLinhaDeComando(Base):
     def test_gera_arquivo(self):
         entrada = self.arquivo("a.xml", XML)

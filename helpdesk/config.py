@@ -10,6 +10,7 @@ RAIZ = Path(__file__).resolve().parent.parent
 CHAVES = RepositorioChaves(RAIZ / "chaves")
 PASTA_CHAMADOS = RAIZ / "chamados"
 BANCO = Path(os.environ.get("HELPDESK_BANCO", RAIZ / "dados" / "usuarios.db"))
+ARQUIVO_AUDITORIA = Path(os.environ.get("HELPDESK_AUDITORIA", RAIZ / "dados" / "auditoria.log"))
 
 
 def obter_senha_chave(confirmar: bool = False) -> bytes:

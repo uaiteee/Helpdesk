@@ -11,17 +11,18 @@ import argparse
 import json
 from pathlib import Path
 
-from helpdesk.autenticacao import (ErroAutenticacao, PwnedPasswords, RepositorioUsuarios,
-                                   SemVerificacao, ServicoAutenticacao)
+from helpdesk.autenticacao import (AuditoriaArquivo, ErroAutenticacao, PwnedPasswords,
+                                   RepositorioUsuarios, SemVerificacao, ServicoAutenticacao)
 from helpdesk.chamados import ServicoChamados
-from helpdesk.config import (BANCO, CHAVES, PASTA_CHAMADOS, obter_senha_chave,
+from helpdesk.config import (ARQUIVO_AUDITORIA, BANCO, CHAVES, PASTA_CHAMADOS, obter_senha_chave,
                              obter_senha_usuario)
 from helpdesk.criptografia import EnvelopeInvalido
 
 
 def criar_servicos(offline: bool = False):
     verificador = SemVerificacao() if offline else PwnedPasswords()
-    autenticacao = ServicoAutenticacao(RepositorioUsuarios(BANCO), verificador=verificador)
+    autenticacao = ServicoAutenticacao(RepositorioUsuarios(BANCO), verificador=verificador,
+                                       auditoria=AuditoriaArquivo(ARQUIVO_AUDITORIA))
     return autenticacao, ServicoChamados(autenticacao, CHAVES, PASTA_CHAMADOS)
 
 

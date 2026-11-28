@@ -15,9 +15,10 @@ from __future__ import annotations
 
 import argparse
 import sys
-import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from pathlib import Path
+
+from defusedxml import ElementTree as ET  # recusa entidades e referências externas (CWE-611/776)
 
 NIVEIS = {"Baixo": 1, "Médio": 2, "Alto": 3}
 
@@ -65,7 +66,7 @@ class LeitorNmapXml:
     def ler(self, caminho: Path | str) -> list[Porta]:
         try:
             raiz = ET.parse(caminho).getroot()
-        except (ET.ParseError, OSError) as erro:
+        except (ET.ParseError, ValueError, OSError) as erro:
             raise ValueError(f"não foi possível ler '{caminho}': {erro}") from erro
         if raiz.tag != "nmaprun":
             raise ValueError(f"'{caminho}' não parece um XML do Nmap")

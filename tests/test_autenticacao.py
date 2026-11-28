@@ -10,9 +10,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from helpdesk.autenticacao import (ErroAutenticacao, HasherScrypt, PoliticaBloqueio, PwnedPasswords,
-                          RepositorioUsuarios, SemVerificacao, ServicoAutenticacao,
-                          VerificadorVazamentos)
+from helpdesk.autenticacao import (AuditoriaArquivo, ErroAutenticacao, HasherScrypt, PoliticaBloqueio,
+                                   PwnedPasswords, RepositorioUsuarios, SemVerificacao,
+                                   ServicoAutenticacao, VerificadorVazamentos)
 
 SENHA = "uma senha bem longa 2026"
 
@@ -219,6 +219,90 @@ class TestPwnedPasswords(unittest.TestCase):
         with patch("helpdesk.autenticacao.urllib.request.urlopen", side_effect=OSError("sem rede")):
             with self.assertRaises(ErroAutenticacao):
                 PwnedPasswords().foi_vazada(self.SENHA)
+
+
+class TestEnumeracaoDeUsuarios(BaseTeste):
+    """Achado A2: conta bloqueada, usuário inexistente e senha errada têm a mesma resposta."""
+
+    def setUp(self):
+        super().setUp()
+        self.servico.cadastrar("alice", SENHA)
+
+    def _mensagem(self, nome, senha="senha errada qualquer"):
+        with self.assertRaises(ErroAutenticacao) as erro:
+            self.servico.autenticar(nome, senha)
+        return str(erro.exception)
+
+    def test_mesma_mensagem_para_os_tres_casos(self):
+        errada = self._mensagem("alice")
+        for _ in range(PoliticaBloqueio.MAX_TENTATIVAS - 1):
+            self._mensagem("alice")
+        bloqueada = self._mensagem("alice")
+        inexistente = self._mensagem("ninguem")
+        self.assertEqual({errada, bloqueada, inexistente}, {errada})
+
+    def test_conta_bloqueada_tambem_gasta_o_tempo_de_uma_derivacao(self):
+        for _ in range(PoliticaBloqueio.MAX_TENTATIVAS):
+            self._mensagem("alice")
+        with patch.object(self.servico.hasher, "gastar_tempo") as gastar:
+            self._mensagem("alice")
+        gastar.assert_called_once()
+
+
+class TestAuditoria(BaseTeste):
+    """Achado A5: login, falhas, bloqueios e cadastros ficam registrados, sem senhas."""
+
+    def setUp(self):
+        super().setUp()
+        self.log = Path(self._pasta.name) / "auditoria.log"
+        self.servico = ServicoAutenticacao(
+            self.repositorio, hasher=HasherScrypt(n=2**10), verificador=SemVerificacao(),
+            relogio=self.relogio, auditoria=AuditoriaArquivo(self.log),
+        )
+
+    def _eventos(self):
+        import json
+        return [json.loads(linha) for linha in self.log.read_text(encoding="utf-8").splitlines()]
+
+    def test_registra_cadastro_login_falha_e_bloqueio(self):
+        self.servico.cadastrar("alice", SENHA)
+        self.servico.autenticar("alice", SENHA)
+        for _ in range(PoliticaBloqueio.MAX_TENTATIVAS):
+            with self.assertRaises(ErroAutenticacao):
+                self.servico.autenticar("alice", "senha errada qualquer")
+        with self.assertRaises(ErroAutenticacao):
+            self.servico.autenticar("alice", SENHA)
+        nomes = [e["evento"] for e in self._eventos()]
+        for esperado in ("cadastro_ok", "login_ok", "login_falha", "conta_bloqueada", "login_bloqueado"):
+            self.assertIn(esperado, nomes)
+
+    def test_nunca_grava_a_senha(self):
+        self.servico.cadastrar("alice", SENHA)
+        with self.assertRaises(ErroAutenticacao):
+            self.servico.autenticar("alice", "senha errada qualquer")
+        texto = self.log.read_text(encoding="utf-8")
+        self.assertNotIn(SENHA, texto)
+        self.assertNotIn("senha errada qualquer", texto)
+
+    def test_nome_com_quebra_de_linha_nao_forja_entradas(self):
+        with self.assertRaises(ErroAutenticacao):
+            self.servico.autenticar("alice\n{\"evento\": \"login_ok\"}", "qualquer senha aqui")
+        eventos = self._eventos()
+        self.assertEqual(len(eventos), 1)
+        self.assertEqual(eventos[0]["evento"], "login_falha")
+
+
+class TestEsquemaDaUrl(unittest.TestCase):
+    """Achado A6: a consulta de senhas vazadas só aceita https."""
+
+    def test_recusa_file_e_http(self):
+        for url in ("file:///tmp/", "http://api.pwnedpasswords.com/range/", "ftp://servidor/"):
+            verificador = PwnedPasswords()
+            verificador.URL = url
+            with patch("helpdesk.autenticacao.urllib.request.urlopen") as abrir:
+                with self.assertRaises(ErroAutenticacao, msg=url):
+                    verificador.foi_vazada("qualquer senha")
+            abrir.assert_not_called()
 
 
 if __name__ == "__main__":
